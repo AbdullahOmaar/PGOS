@@ -81,7 +81,10 @@ select cron.alter_job(
   $cmd$
 );
 
--- المراقبة اللي كانت ناقصة: لو آخر كوميت مسجل أقدم من ٦ ساعات، نبّه.
+
+-- المراقبة: لو آخر كوميت مسجل أقدم من ٦ ساعات، إشعار للمالك.
+-- (kind لازم يكون من القايمة المسموحة في os_notifications_kind_check، وrecipient_uid إلزامي
+--  — الاتنين اتكشفوا بالتشغيل مش بالقراية.)
 create or replace function public.os_commit_freshness_check()
 returns jsonb
 language plpgsql
@@ -91,15 +94,23 @@ as $fn$
 declare
   v_last timestamptz;
   v_age  interval;
+  v_owner uuid;
 begin
   select max(seen_at) into v_last from public.os_commit_links;
   v_age := now() - coalesce(v_last, 'epoch'::timestamptz);
   if v_age < interval '6 hours' then
     return jsonb_build_object('ok', true, 'stale', false, 'last', v_last);
   end if;
-  insert into public.os_notifications(id, kind, body, created_at)
-  values (gen_random_uuid(),
-          'commit_sync_stale',
+  select p.auth_uid into v_owner
+    from public.perm_people p
+   where p.kind = 'human' and p.is_admin and p.active and p.auth_uid is not null
+   order by p.auth_uid
+   limit 1;
+  if v_owner is null then
+    return jsonb_build_object('ok', false, 'stale', true, 'error', 'no_recipient', 'last', v_last);
+  end if;
+  insert into public.os_notifications(id, kind, recipient_uid, actor_name, body, created_at)
+  values (gen_random_uuid(), 'critical', v_owner, 'اوس — مزامنة الكومتات',
           format('آخر كوميت مسجل في اوس عمره %s (آخر واحد: %s). يعني فيه push ومحدش وصّل.', v_age, coalesce(v_last::text,'—')),
           now());
   return jsonb_build_object('ok', true, 'stale', true, 'last', v_last, 'age', v_age::text);
@@ -108,4 +119,3 @@ $fn$;
 
 select cron.schedule('os_commit_freshness', '17 * * * *',
   $$select public.os_commit_freshness_check();$$);
-
