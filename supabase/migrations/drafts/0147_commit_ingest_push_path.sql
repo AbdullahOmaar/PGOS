@@ -29,7 +29,8 @@ declare
   v_allowed constant text[] := array[
     'AbdullahOmaar/family-expenses',
     'AbdullahOmaar/teacher-app',
-    'AbdullahOmaar/pgos-site'
+    'AbdullahOmaar/pgos-site',
+    'AbdullahOmaar/PGOS'
   ];
 begin
   if v_token is null then
