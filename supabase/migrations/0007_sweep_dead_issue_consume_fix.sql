@@ -104,7 +104,10 @@ begin
        where s.from_ref = 'call:'||cc.id::text and s.consumed_at is null
       returning s.id
     )
-    select cc.id from closed_calls cc;
+    /* 2027-01-02 (أمر main ٨:١٨ص): نفس السطر اللي كان بيكسر الدالة على الإنتاج —
+       select من غير INTO/PERFORM جوه plpgsql بيرمي «query has no destination for result data»،
+       فالـsweep فشل من ٠٥:٠٠Z (كرون job 41: ١٣ فشل ورا بعض). التصحيح: عدّاد بـINTO. */
+    select count(*) into v_row from closed_calls cc;
     get diagnostics v_row := row_count;
     v_pending := v_pending + v_row;
     update public.os_item_calls c
