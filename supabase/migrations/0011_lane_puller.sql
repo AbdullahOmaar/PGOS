@@ -968,22 +968,24 @@ stable
 security definer
 set search_path to 'public'
 as $fn$
+  with j as (select jobid, schedule, active from cron.job where jobname = 'os_lane_pull_cycle'),
+       last as (select d.jobid, d.runid, d.status, d.start_time
+                  from cron.job_run_details d join j on j.jobid = d.jobid
+                 order by d.start_time desc limit 1),
+       succ as (select max(d.start_time) as at from cron.job_run_details d join j on j.jobid = d.jobid where d.status = 'succeeded')
   select jsonb_build_object(
-    'job_exists',  exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle'),
-    'job_active',  exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle' and active),
-    'job_ids',     (select jsonb_agg(jobid order by jobid) from cron.job where jobname = 'os_lane_pull_cycle'),
-    'schedule',    (select max(schedule) from cron.job where jobname = 'os_lane_pull_cycle'),
-    'last_run',    (select jsonb_build_object('jobid', d.jobid, 'runid', d.runid, 'status', d.status, 'start_time', d.start_time)
-                      from cron.job_run_details d join cron.job j on j.jobid = d.jobid
-                     where j.jobname = 'os_lane_pull_cycle' order by d.start_time desc limit 1),
-    'last_success_at', (select max(d.start_time) from cron.job_run_details d join cron.job j on j.jobid = d.jobid
-                         where j.jobname = 'os_lane_pull_cycle' and d.status = 'succeeded'),
-    'stale_minutes', (select round(extract(epoch from (now() - max(d.start_time)))/60.0, 1)
-                        from cron.job_run_details d join cron.job j on j.jobid = d.jobid
-                       where j.jobname = 'os_lane_pull_cycle'),
-    'healthy', (exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle' and active)
-                and coalesce((select max(d.start_time) from cron.job_run_details d join cron.job j on j.jobid = d.jobid
-                               where j.jobname = 'os_lane_pull_cycle') > now() - interval '45 minutes', false)));
+    'job_exists',  exists (select 1 from j),
+    'job_active',  exists (select 1 from j where active),
+    'job_ids',     (select jsonb_agg(jobid order by jobid) from j),
+    'schedule',    (select max(schedule) from j),
+    'last_run',    (select to_jsonb(last) from last),
+    'last_success_at', (select at from succ),
+    'stale_minutes', (select round(extract(epoch from (now() - start_time))/60.0, 1) from last),
+    /* 2027-01-02 (أمر main ١٠:١٠ص): الكرون الجديد اللي لسه ماشغّلش مش «مريض» — يفضل صامت
+       لحد أول دورة، وبعد كده يقارن. */
+    'healthy', (exists (select 1 from j where active)
+                and coalesce((select start_time from last) is null
+                             or (select start_time from last) > now() - interval '45 minutes', true)));
 $fn$;
 
 -- ١١) كرون واحد لكل اللينات
