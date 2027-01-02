@@ -6,6 +6,18 @@
 
 PGOS defines how work is authorized, planned, executed, verified, changed, released, and learned. It does **not** define a project's product strategy, domain rules, technical stack, or regulatory obligations.
 
+## Migration numbering — مدى لكل كاتب
+
+`supabase/migrations/` بيتكتب من أكتر من وكيل في نفس الوقت، فالأرقام بتتزاحم. المدى ثابت ومحجوز:
+
+| المدى | صاحبه |
+| --- | --- |
+| `0004`–`0099` | PGOS core build |
+| `0100`–`0199` | ساحب اللينات (lane puller) |
+| `0200`+ | منفّذ بناء / build-executor |
+
+**القواعد:** محدش ياخد رقم برّه مداه · محدش يعيد ترقيم ملف حد تاني · لو المدى خلص، يتوسّع بقرار مكتوب هنا الأول.
+
 ## Independence
 
 PGOS is a new standalone framework. It does not inherit approvals, policies, records, repository structure, permissions, or architecture from AIBA, MWOS, Aureon, Nuvio, or any other existing project.
