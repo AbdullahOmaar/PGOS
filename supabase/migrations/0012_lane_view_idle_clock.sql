@@ -205,4 +205,47 @@ create or replace view public.v_os_lane as
          LIMIT 1) c ON true
      LEFT JOIN os_lane_archive ar ON ar.owner_ref = m.owner_ref;
 
+-- ٣) os_lanes_mark_dormant: المالك والبشري مش خاملين
+CREATE OR REPLACE FUNCTION public.os_lanes_mark_dormant()
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare v_n int := 0; v_names text[] := '{}'; v_rev int := 0;
+begin
+  /* رجوع تلقائي: لينة dormant كتبت تاني → ترجع شغالة لوحدها. */
+  with rv as (
+    update public.os_lane_owner o
+       set stopped_at = null, stopped_by = null, stopped_reason = null
+      from public.v_os_lane l
+     where l.owner_ref = o.owner_ref
+       and o.stopped_reason like 'dormant:%'
+       and l.last_activity_at is not null
+       and l.last_activity_at > o.stopped_at
+    returning 1
+  ) select count(*) into v_rev from rv;
+
+  with d as (
+    update public.os_lane_owner o
+       set stopped_at = now(), stopped_by = 'system:lane-unify',
+           stopped_reason = 'dormant:72h_silent_zero_open_items'
+      from public.v_os_lane l
+     where l.owner_ref = o.owner_ref
+       and o.stopped_at is null
+       and coalesce(l.hours_idle, 0) >= 72
+       and coalesce(o.owner_ref,'') not in ('pgos-core-build','sanad','ops')
+       /* 2027-01-02 (أمر main ١١:١٨ص): المالك والبشري مش «لينات خاملة».
+          بودي human=true — تعليمه dormant مالهاش معنى، وhours_idle بتاعه مش دليل نوم.
+          ونفس الاستثناء لأي لينة kind='owner' (مش مستخدمة دلوقتي بس القاعدة تتكتب). */
+       and not coalesce(l.human, false)
+       and coalesce((select k.kind from public.os_lane_kind k
+                      where public.os_lane_norm(k.lane) = public.os_lane_norm(l.name)
+                      order by k.set_at desc nulls last limit 1), '') <> 'owner'
+       and not exists (select 1 from public.pgos_issues p where p.lane_ref = l.name and p.closed_at is null)
+    returning o.owner_ref
+  ) select count(*), coalesce(array_agg(owner_ref), '{}') into v_n, v_names from d;
+  return jsonb_build_object('dormant_marked', v_n, 'lanes', to_jsonb(v_names), 'revived', v_rev);
+end $function$;
+
 commit;
