@@ -248,4 +248,70 @@ begin
   return jsonb_build_object('dormant_marked', v_n, 'lanes', to_jsonb(v_names), 'revived', v_rev);
 end $function$;
 
+-- ٤) os_lane_auto_stop: نفس استثناء المالك والبشري
+CREATE OR REPLACE FUNCTION public.os_lane_auto_stop(p_dry boolean DEFAULT true)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare r record; v_out jsonb := '[]'::jsonb; v_res jsonb; v_moved int; v_to text;
+begin
+  perform set_config('os.actor_name', 'cron:os_lane_auto_stop', true);
+  for r in select s.owner_ref, s.lane, s.assignee_ref, s.hours_idle
+             from v_os_lane_stage s
+            where s.auto_stop_12h
+              /* 2027-01-02 (أمر main ١١:٢١ص): المالك والبشري مش «خط خامل».
+                 نفس استثناء os_lanes_mark_dormant — التوقف الآلي للينات الشغالة بس. */
+              and not coalesce(s.human, false)
+              and coalesce((select k.kind from public.os_lane_kind k
+                             where public.os_lane_norm(k.lane) = public.os_lane_norm(s.lane)
+                             order by k.set_at desc nulls last limit 1), '') <> 'owner'
+            order by s.owner_ref
+  loop
+    -- استثناء تشغيلي مش تصنيف بشري: بوس ورفعت حسابات ميوز (agents) بس خطوط إدارة،
+    -- فالتوقف التلقائي مقفول عليهم بقرار بودي 2026-12-07 12:46. الفيو بيستثنيهم بالـowner_ref،
+    -- والسطر ده حماية تانية لو الفيو اتغير يومًا.
+    if r.owner_ref = any (array['boss','rifaat']) then
+      continue;
+    end if;
+    if p_dry then
+      v_out := v_out || jsonb_build_object('owner_ref', r.owner_ref, 'lane', r.lane,
+        'hours_idle', r.hours_idle,
+        'backup', (select backup_owner from os_lane_owner where owner_ref = r.owner_ref),
+        'open_items', (select count(*) from pgos_issues i where i.assignee_ref = r.assignee_ref
+                        and i.status_type not in ('completed','canceled') and i.archived_at is null));
+    else
+      begin
+        update os_lane_owner
+           set stopped_at = now(), stopped_by = 'auto:12h',
+               stopped_reason = case
+                 when r.hours_idle is null then 'من غير أثر مسجّل — توقف تلقائي'
+                 else 'صفر نشاط ' || round(coalesce(r.hours_idle, 0)) || ' ساعة — توقف تلقائي'
+               end
+         where owner_ref = r.owner_ref and stopped_at is null;
+        if not found then continue; end if;
+        insert into os_write_log(tbl, row_id, row_ref, action, actor_name, screen, changed)
+          values ('os_lane_owner', r.owner_ref, r.lane, 'update', 'اوس', 'pulse',
+                  jsonb_build_object('auto_stop_12h', true, 'hours_idle', r.hours_idle));
+        -- النقل الأول. لو رفع خطأ، البلوك كله بيترجع (بما فيه قفل الخط) —
+        -- الخط مايتقفلش وبند ضايع عليه.
+        v_res := public.os_lane_failover_run(r.owner_ref, false);
+        v_moved := coalesce((v_res->>'moved')::int, 0);
+        v_to := v_res->>'to';
+        v_out := v_out || jsonb_build_object('owner_ref', r.owner_ref, 'lane', r.lane,
+          'stopped', true, 'moved', v_moved, 'to', v_to);
+      exception when others then
+        insert into os_write_log(tbl, row_id, row_ref, action, actor_name, screen, changed)
+          values ('os_lane_owner', r.owner_ref, r.lane, 'update', 'اوس', 'pulse',
+                  jsonb_build_object('stop_deferred', true, 'move_failed', sqlerrm));
+        v_out := v_out || jsonb_build_object('owner_ref', r.owner_ref, 'lane', r.lane,
+          'stopped', false, 'deferred', true, 'error', sqlerrm);
+      end;
+    end if;
+  end loop;
+  return jsonb_build_object('dry', p_dry, 'count', jsonb_array_length(v_out), 'lanes', v_out,
+    'rule', 'توقف تلقائي بعد ١٢ ساعة بلا نشاط — والعدّاد بيبدأ من آخر أثر أو آخر نبضة «أنا شغال» أو آخر تكليف جديد على الخط. مستثنى: بوس ورفعت (استثناء تشغيلي لأنهم خطوط إدارة — حسابات ميوز مش بشر) والخطوط الخارجية (شغل بره اوس). بنوده تتنقل لخط النسخ الاحتياطي (١٠ في المرة) وبيتسجل صف في os_lane_failover. لو النقل فشل، الخط مايتقفلش والنقل بيتأجل للدورة اللي بعدها.');
+end $function$;
+
 commit;
