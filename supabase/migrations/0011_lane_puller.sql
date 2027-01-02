@@ -375,6 +375,7 @@ set search_path to 'public'
 as $fn$
 declare r record; v_chan uuid; v_msg uuid; v_body text;
         v_brief int := 0; v_nosurf int := 0; v_marked int := 0; v_done int := 0; v_dead int := 0;
+        v_nudged int := 0;
 begin
   perform set_config('os.actor_name','cron:os_lane_pull_cycle',true);
   /* إشارة نداء مقفول = ميتة: تتحرق بدل ما تفضل في inbox اللينة للأبد وتعدّ في open_count. */
@@ -435,7 +436,45 @@ begin
       end if;
     end if;
   end loop;
-  return jsonb_build_object('ok',true,'dry',p_dry,'briefed',v_brief,'marked_delivered',v_done,'no_surface',v_nosurf,'dead_signals_consumed',v_dead);
+  /* 2027-01-02 (أمر main ١٠:٠٥ص): تنبيه واحد لكل نداء — ٦ ساعات من التسليم ولسه من غير رد.
+     مرة واحدة لكل نداء (delivery_reason بيمسك 'nudged')، ورسالة واحدة مجمّعة لكل لينة،
+     بتروح قناة اللينة، ومفيش نداء جديد بيتفتح بسببه. */
+  for r in
+    select coalesce(public.os_lane_resolve(c.lane), c.lane) as lane,
+           count(*) as n,
+           string_agg(c.issue_identifier, ' · ' order by c.due_at) as items,
+           min(c.id::text) as first_id
+      from public.os_item_calls c
+     where c.closed_at is null and c.answered_at is null
+       and c.delivered_at is not null
+       and c.delivered_at < now() - interval '6 hours'
+       and coalesce(c.delivery_reason,'') not like '%nudged%'
+     group by 1
+  loop
+    select lc.channel_id into v_chan
+      from public.os_lane_channel lc
+     where lc.active and public.os_lane_norm(lc.lane) = public.os_lane_norm(r.lane)
+     limit 1;
+    if v_chan is null then continue; end if;
+    if not p_dry then
+      insert into public.os_channel_messages(channel_id, author_name, body, source_ref)
+      select v_chan, 'اوس — ساحب',
+             left('تنبيه: '||r.n||' نداء مستني رد من أكتر من ٦ ساعات — '||r.items
+                  ||' · الرد: os_call_answer على النداء المفتوح (مفيش نداء جديد)', 300),
+             'callnudge:'||r.lane||':'||r.first_id
+       where not exists (select 1 from public.os_channel_messages m
+                          where m.source_ref = 'callnudge:'||r.lane||':'||r.first_id);
+      update public.os_item_calls c
+         set delivery_reason = left(coalesce(c.delivery_reason,'') || ' | nudged', 300)
+       where c.closed_at is null and c.answered_at is null
+         and c.delivered_at is not null and c.delivered_at < now() - interval '6 hours'
+         and coalesce(public.os_lane_resolve(c.lane), c.lane) = r.lane
+         and coalesce(c.delivery_reason,'') not like '%nudged%';
+      v_nudged := v_nudged + 1;
+    end if;
+  end loop;
+
+  return jsonb_build_object('ok',true,'dry',p_dry,'briefed',v_brief,'marked_delivered',v_done,'no_surface',v_nosurf,'dead_signals_consumed',v_dead,'nudged_lanes',v_nudged);
 end $fn$;
 
 -- ٩) قياس: كل لينة — كام نداء مفتوح، كام اتسلّم، كام لسه مااتسلّمش
@@ -921,11 +960,42 @@ insert into public.os_system_actors(name, purpose, created_by)
 select 'os_lane_pull_cycle', 'الساحب الواحد لكل اللينات — يوصّل النداء لسطح اللينة ويسجّل التسليم', 'pgos-core-build'
 where not exists (select 1 from public.os_system_actors where name = 'os_lane_pull_cycle');
 
+-- ١٠ج) فحص صحة كرون الساحب — لو اتغيّر أو وقف، ده خلل مش صدفة
+create or replace function public.os_lane_puller_health()
+returns jsonb
+language sql
+stable
+security definer
+set search_path to 'public'
+as $fn$
+  select jsonb_build_object(
+    'job_exists',  exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle'),
+    'job_active',  exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle' and active),
+    'job_ids',     (select jsonb_agg(jobid order by jobid) from cron.job where jobname = 'os_lane_pull_cycle'),
+    'schedule',    (select max(schedule) from cron.job where jobname = 'os_lane_pull_cycle'),
+    'last_run',    (select jsonb_build_object('jobid', d.jobid, 'runid', d.runid, 'status', d.status, 'start_time', d.start_time)
+                      from cron.job_run_details d join cron.job j on j.jobid = d.jobid
+                     where j.jobname = 'os_lane_pull_cycle' order by d.start_time desc limit 1),
+    'last_success_at', (select max(d.start_time) from cron.job_run_details d join cron.job j on j.jobid = d.jobid
+                         where j.jobname = 'os_lane_pull_cycle' and d.status = 'succeeded'),
+    'stale_minutes', (select round(extract(epoch from (now() - max(d.start_time)))/60.0, 1)
+                        from cron.job_run_details d join cron.job j on j.jobid = d.jobid
+                       where j.jobname = 'os_lane_pull_cycle'),
+    'healthy', (exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle' and active)
+                and coalesce((select max(d.start_time) from cron.job_run_details d join cron.job j on j.jobid = d.jobid
+                               where j.jobname = 'os_lane_pull_cycle') > now() - interval '45 minutes', false)));
+$fn$;
+
 -- ١١) كرون واحد لكل اللينات
 do $cron$
+declare v_id bigint;
 begin
-  if exists (select 1 from cron.job where jobname = 'os_lane_pull_cycle') then
-    perform cron.unschedule('os_lane_pull_cycle');
+  /* 2027-01-02 (أمر main ١٠:٠٥ص): إعادة تطبيق الملف كانت بتشيل الجدولة وتعمل واحدة جديدة،
+     فمعرّف الكرون بيتغيّر (128 → 129 → 130) من غير سبب. بقى: لو موجود نصلّحه في مكانه. */
+  select jobid into v_id from cron.job where jobname = 'os_lane_pull_cycle' order by jobid limit 1;
+  if v_id is not null then
+    update cron.job set schedule = '*/15 * * * *', active = true where jobid = v_id;
+    return;
   end if;
   perform cron.schedule('os_lane_pull_cycle', '*/15 * * * *',
     $cmd$select set_config('os.agent_ref','agent:system:os_lane_pull_cycle',true);
